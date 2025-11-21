@@ -18,7 +18,9 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
+    QMenu,
     QScrollArea,
     QSpinBox,
     QToolButton,
@@ -27,6 +29,8 @@ from PySide6.QtWidgets import (
 )
 
 from dc_options import Options
+
+_NO_VALUE = object()
 
 
 class CollapsibleSection(QWidget):
@@ -58,6 +62,9 @@ class CollapsibleSection(QWidget):
         if text:
             self._button.setToolTip(text)
             self._content.setToolTip(text)
+
+    def header_button(self) -> QToolButton:
+        return self._button
 
     def _toggle(self, checked: bool) -> None:
         self._button.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
@@ -195,7 +202,8 @@ class OptionsEditor(QDialog):
         form = QFormLayout(container)
         form.setLabelAlignment(Qt.AlignLeft)
         form.setFormAlignment(Qt.AlignTop)
-        self._build_fields(form, options.__class__, options, prefix="")
+        self._form = form
+        self._build_fields(self._form, options.__class__, options, prefix="")
         scroll.setWidget(container)
         root_layout.addWidget(scroll)
 
@@ -225,6 +233,7 @@ class OptionsEditor(QDialog):
                 inner.setFormAlignment(Qt.AlignTop)
                 section.set_content_layout(inner)
                 section.set_description(meta.get("description"))
+                self._attach_section_reset(section, meta, path)
                 self._build_fields(inner, value.__class__, value, prefix=path + ".")
                 layout.addRow(section)
                 continue
@@ -242,6 +251,7 @@ class OptionsEditor(QDialog):
             label = QLabel(label_text)
             if description:
                 label.setToolTip(description)
+            self._attach_field_reset_menu(label, editor, meta, path)
             layout.addRow(label, editor)
 
     def _create_editor(self, annotation: Any, value: Any, meta: dict[str, Any]) -> Optional[ValueEditor]:
@@ -262,15 +272,100 @@ class OptionsEditor(QDialog):
 
         return StringEditor(str(initial) if initial is not None else "")
 
+    def _attach_field_reset_menu(self, label: QLabel, editor: ValueEditor, meta: dict[str, Any], path: str) -> None:
+        if not self._has_default(meta):
+            return
+
+        def make_handler(widget):
+            def handler(pos):
+                menu = QMenu(widget)
+                action = menu.addAction("Reset to default")
+                action.triggered.connect(lambda: self._reset_value(editor, meta, path))
+                menu.exec(widget.mapToGlobal(pos))
+
+            return handler
+
+        for widget in (label, editor):
+            widget.setContextMenuPolicy(Qt.CustomContextMenu)
+            widget.customContextMenuRequested.connect(make_handler(widget))
+
+    def _attach_section_reset(self, section: CollapsibleSection, meta: dict[str, Any], path: str) -> None:
+        if not self._has_default(meta):
+            return
+
+        def make_handler(widget):
+            def handler(pos):
+                menu = QMenu(widget)
+                action = menu.addAction("Reset section to default")
+                action.triggered.connect(lambda: self._reset_section(meta, path))
+                menu.exec(widget.mapToGlobal(pos))
+
+            return handler
+
+        for widget in (section, section.header_button()):
+            widget.setContextMenuPolicy(Qt.CustomContextMenu)
+            widget.customContextMenuRequested.connect(make_handler(widget))
+
+    def _reset_value(self, editor: ValueEditor, meta: dict[str, Any], path: str) -> None:
+        value = self._coerce_default_for_editor(editor, meta)
+        editor.set_value(value)
+        self._options.set(path, value)
+
+    def _reset_section(self, meta: dict[str, Any], path: str) -> None:
+        value = self._compute_default(meta)
+        if value is None:
+            return
+        self._options.set(path, value)
+        self._refresh_form()
+
+    def _refresh_form(self) -> None:
+        self._clear_layout(self._form)
+        self._build_fields(self._form, self._options.__class__, self._options, prefix="")
+
+    def _clear_layout(self, layout: QLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            child_layout = item.layout()
+            if widget is not None:
+                widget.deleteLater()
+            if child_layout is not None:
+                self._clear_layout(child_layout)
+
     @staticmethod
     def _initial_value(value: Any, meta: dict[str, Any]) -> Any:
-        if value is not None:
+        if value is not _NO_VALUE and value is not None:
             return value
         if "default" in meta:
             return meta["default"]
         factory = meta.get("default_factory")
         if callable(factory):
             return factory()
+        return None
+
+    @staticmethod
+    def _has_default(meta: dict[str, Any]) -> bool:
+        if "default" in meta:
+            return True
+        return callable(meta.get("default_factory"))
+
+    @staticmethod
+    def _compute_default(meta: dict[str, Any]) -> Any:
+        return OptionsEditor._initial_value(_NO_VALUE, meta)
+
+    @staticmethod
+    def _coerce_default_for_editor(editor: ValueEditor, meta: dict[str, Any]) -> Any:
+        value = OptionsEditor._compute_default(meta)
+        if isinstance(editor, BoolEditor):
+            return bool(value)
+        if isinstance(editor, IntEditor):
+            return 0 if value is None else int(value)
+        if isinstance(editor, FloatEditor):
+            return 0.0 if value is None else float(value)
+        if isinstance(editor, ChoiceEditor):
+            return value
+        if isinstance(editor, StringEditor):
+            return "" if value is None else str(value)
         return value
 
     @staticmethod
