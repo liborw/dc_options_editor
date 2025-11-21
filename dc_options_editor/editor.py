@@ -256,7 +256,8 @@ class OptionsEditor(QDialog):
 
     def _create_editor(self, annotation: Any, value: Any, meta: dict[str, Any]) -> Optional[ValueEditor]:
         declared_type = self._strip_optional(annotation)
-        initial = self._initial_value(value, meta)
+        sentinel = _NO_VALUE if value is None else value
+        initial = self._initial_value(sentinel, meta)
 
         if meta.get("choices"):
             return ChoiceEditor(initial, meta["choices"], meta.get("labels"))
