@@ -43,7 +43,7 @@ class CollapsibleSection(QWidget):
         self._button = QToolButton(self)
         self._button.setText(title)
         self._button.setCheckable(True)
-        self._button.setChecked(True)
+        self._button.setChecked(False)
         self._button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self._button.setArrowType(Qt.DownArrow)
 
@@ -55,6 +55,8 @@ class CollapsibleSection(QWidget):
         layout.addWidget(self._content)
 
         self._button.toggled.connect(self._toggle)
+        # Sync initial visibility with default checked state.
+        self._toggle(self._button.isChecked())
 
     def set_content_layout(self, layout: QFormLayout) -> None:
         self._content.setLayout(layout)
@@ -200,10 +202,21 @@ class OptionsEditor(QDialog):
     def __init__(self, options: Options, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._options = options
+        self._sections: list[CollapsibleSection] = []
         self.setWindowTitle(f"{options.__class__.__name__} Editor")
         self.resize(720, 640)
 
         root_layout = QVBoxLayout(self)
+
+        controls = QHBoxLayout()
+        expand_all_btn = QToolButton(self)
+        expand_all_btn.setText("Expand all")
+        collapse_all_btn = QToolButton(self)
+        collapse_all_btn.setText("Collapse all")
+        controls.addWidget(expand_all_btn)
+        controls.addWidget(collapse_all_btn)
+        controls.addStretch()
+        root_layout.addLayout(controls)
 
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
@@ -220,6 +233,9 @@ class OptionsEditor(QDialog):
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.accept)
         root_layout.addWidget(buttons)
+
+        expand_all_btn.clicked.connect(self._expand_all_sections)
+        collapse_all_btn.clicked.connect(self._collapse_all_sections)
 
     @classmethod
     def edit(cls, options: Options) -> Options:
@@ -243,6 +259,7 @@ class OptionsEditor(QDialog):
                 section.set_content_layout(inner)
                 section.set_description(meta.description)
                 self._attach_section_reset(section, field, meta, path)
+                self._sections.append(section)
                 self._build_fields(inner, value.__class__, value, prefix=path + ".")
                 layout.addRow(section)
                 continue
@@ -330,6 +347,7 @@ class OptionsEditor(QDialog):
 
     def _refresh_form(self) -> None:
         self._clear_layout(self._form)
+        self._sections.clear()
         self._build_fields(self._form, self._options.__class__, self._options, prefix="")
 
     def _clear_layout(self, layout: QLayout) -> None:
@@ -417,6 +435,16 @@ class OptionsEditor(QDialog):
                 doc=raw.get("doc"),
             )
         return OptionMeta()
+
+    def _expand_all_sections(self) -> None:
+        for section in self._sections:
+            section.header_button().setChecked(True)
+            section._toggle(True)
+
+    def _collapse_all_sections(self) -> None:
+        for section in self._sections:
+            section.header_button().setChecked(False)
+            section._toggle(False)
 
     @staticmethod
     def _strip_optional(annotation: Any) -> Any:
