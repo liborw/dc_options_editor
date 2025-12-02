@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass
+from dataclasses import MISSING, fields, is_dataclass
 from functools import partial
+from types import FrameType
 from typing import Any, Optional, Union, get_args, get_origin, Annotated
 
 from PySide6.QtCore import Qt, Signal
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from dc_options import Options
+from dc_options.metadata import OptionMeta
 
 _NO_VALUE = object()
 
@@ -46,7 +48,6 @@ class CollapsibleSection(QWidget):
         self._button.setArrowType(Qt.DownArrow)
 
         self._content = QFrame(self)
-        self._content.setFrameShape(QFrame.StyledPanel)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -101,12 +102,16 @@ class BoolEditor(ValueEditor):
 
 
 class IntEditor(ValueEditor):
-    def __init__(self, value: int, meta: dict[str, Any], parent: Optional[QWidget] = None) -> None:
+    def __init__(self, value: int, meta: OptionMeta, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._spin = QSpinBox(self)
-        self._spin.setRange(int(meta.get("min", -1_000_000)), int(meta.get("max", 1_000_000)))
-        if meta.get("step") is not None:
-            self._spin.setSingleStep(int(meta["step"]))
+        lower, upper = meta.bounds or (None, None)
+        self._spin.setRange(
+            int(lower) if lower is not None else -1_000_000,
+            int(upper) if upper is not None else 1_000_000,
+        )
+        if meta.step is not None:
+            self._spin.setSingleStep(int(meta.step))
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._spin)
@@ -121,12 +126,16 @@ class IntEditor(ValueEditor):
 
 
 class FloatEditor(ValueEditor):
-    def __init__(self, value: float, meta: dict[str, Any], parent: Optional[QWidget] = None) -> None:
+    def __init__(self, value: float, meta: OptionMeta, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._spin = QDoubleSpinBox(self)
-        self._spin.setRange(float(meta.get("min", -1_000_000.0)), float(meta.get("max", 1_000_000.0)))
-        if meta.get("step") is not None:
-            self._spin.setSingleStep(float(meta["step"]))
+        lower, upper = meta.bounds or (None, None)
+        self._spin.setRange(
+            float(lower) if lower is not None else -1_000_000.0,
+            float(upper) if upper is not None else 1_000_000.0,
+        )
+        if meta.step is not None:
+            self._spin.setSingleStep(float(meta.step))
         self._spin.setDecimals(6)
         self._spin.setKeyboardTracking(False)
         layout = QHBoxLayout(self)
@@ -223,8 +232,8 @@ class OptionsEditor(QDialog):
         for field in fields(datacls):
             path = prefix + field.name
             value = getattr(instance, field.name)
-            meta = field.metadata.get("option", {})
-            label_text = meta.get("label") or field.name
+            meta = self._meta(field)
+            label_text = meta.label or field.name
 
             if is_dataclass(value):
                 section = CollapsibleSection(label_text)
@@ -232,35 +241,35 @@ class OptionsEditor(QDialog):
                 inner.setLabelAlignment(Qt.AlignLeft)
                 inner.setFormAlignment(Qt.AlignTop)
                 section.set_content_layout(inner)
-                section.set_description(meta.get("description"))
-                self._attach_section_reset(section, meta, path)
+                section.set_description(meta.description)
+                self._attach_section_reset(section, field, meta, path)
                 self._build_fields(inner, value.__class__, value, prefix=path + ".")
                 layout.addRow(section)
                 continue
 
-            editor = self._create_editor(field.type, value, meta)
+            editor = self._create_editor(field, value, meta)
             if editor is None:
                 continue
 
             editor.valueChanged.connect(partial(self._options.set, path))
-            editor.setEnabled(meta.get("editable", True))
-            description = meta.get("description")
+            editor.setEnabled(meta.editable)
+            description = meta.description
             if description:
                 editor.setToolTip(description)
 
             label = QLabel(label_text)
             if description:
                 label.setToolTip(description)
-            self._attach_field_reset_menu(label, editor, meta, path)
+            self._attach_field_reset_menu(label, editor, field, meta, path)
             layout.addRow(label, editor)
 
-    def _create_editor(self, annotation: Any, value: Any, meta: dict[str, Any]) -> Optional[ValueEditor]:
-        declared_type = self._strip_optional(annotation)
+    def _create_editor(self, field, value: Any, meta: OptionMeta) -> Optional[ValueEditor]:
+        declared_type = self._strip_optional(field.type)
         sentinel = _NO_VALUE if value is None else value
-        initial = self._initial_value(sentinel, meta)
+        initial = self._initial_value(sentinel, field, meta)
 
-        if meta.get("choices"):
-            return ChoiceEditor(initial, meta["choices"], meta.get("labels"))
+        if meta.choices:
+            return ChoiceEditor(initial, meta.choices, meta.labels)
 
         if self._is_bool_type(declared_type):
             return BoolEditor(bool(initial))
@@ -273,15 +282,15 @@ class OptionsEditor(QDialog):
 
         return StringEditor(str(initial) if initial is not None else "")
 
-    def _attach_field_reset_menu(self, label: QLabel, editor: ValueEditor, meta: dict[str, Any], path: str) -> None:
-        if not self._has_default(meta):
+    def _attach_field_reset_menu(self, label: QLabel, editor: ValueEditor, field, meta: OptionMeta, path: str) -> None:
+        if not self._has_default(field, meta):
             return
 
         def make_handler(widget):
             def handler(pos):
                 menu = QMenu(widget)
                 action = menu.addAction("Reset to default")
-                action.triggered.connect(lambda: self._reset_value(editor, meta, path))
+                action.triggered.connect(lambda: self._reset_value(editor, field, meta, path))
                 menu.exec(widget.mapToGlobal(pos))
 
             return handler
@@ -290,15 +299,15 @@ class OptionsEditor(QDialog):
             widget.setContextMenuPolicy(Qt.CustomContextMenu)
             widget.customContextMenuRequested.connect(make_handler(widget))
 
-    def _attach_section_reset(self, section: CollapsibleSection, meta: dict[str, Any], path: str) -> None:
-        if not self._has_default(meta):
+    def _attach_section_reset(self, section: CollapsibleSection, field, meta: OptionMeta, path: str) -> None:
+        if not self._has_default(field, meta):
             return
 
         def make_handler(widget):
             def handler(pos):
                 menu = QMenu(widget)
                 action = menu.addAction("Reset section to default")
-                action.triggered.connect(lambda: self._reset_section(meta, path))
+                action.triggered.connect(lambda: self._reset_section(field, meta, path))
                 menu.exec(widget.mapToGlobal(pos))
 
             return handler
@@ -307,13 +316,13 @@ class OptionsEditor(QDialog):
             widget.setContextMenuPolicy(Qt.CustomContextMenu)
             widget.customContextMenuRequested.connect(make_handler(widget))
 
-    def _reset_value(self, editor: ValueEditor, meta: dict[str, Any], path: str) -> None:
-        value = self._coerce_default_for_editor(editor, meta)
+    def _reset_value(self, editor: ValueEditor, field, meta: OptionMeta, path: str) -> None:
+        value = self._coerce_default_for_editor(editor, field, meta)
         editor.set_value(value)
         self._options.set(path, value)
 
-    def _reset_section(self, meta: dict[str, Any], path: str) -> None:
-        value = self._compute_default(meta)
+    def _reset_section(self, field, meta: OptionMeta, path: str) -> None:
+        value = self._compute_default(field, meta)
         if value is None:
             return
         self._options.set(path, value)
@@ -334,29 +343,26 @@ class OptionsEditor(QDialog):
                 self._clear_layout(child_layout)
 
     @staticmethod
-    def _initial_value(value: Any, meta: dict[str, Any]) -> Any:
+    def _initial_value(value: Any, field, meta: OptionMeta) -> Any:
         if value is not _NO_VALUE and value is not None:
             return value
-        if "default" in meta:
-            return meta["default"]
-        factory = meta.get("default_factory")
-        if callable(factory):
-            return factory()
+        default = OptionsEditor._default_value(field, meta)
+        if default is not MISSING:
+            return default
         return None
 
     @staticmethod
-    def _has_default(meta: dict[str, Any]) -> bool:
-        if "default" in meta:
-            return True
-        return callable(meta.get("default_factory"))
+    def _has_default(field, meta: OptionMeta) -> bool:
+        return OptionsEditor._default_value(field, meta) is not MISSING
 
     @staticmethod
-    def _compute_default(meta: dict[str, Any]) -> Any:
-        return OptionsEditor._initial_value(_NO_VALUE, meta)
+    def _compute_default(field, meta: OptionMeta) -> Any:
+        default = OptionsEditor._default_value(field, meta)
+        return None if default is MISSING else default
 
     @staticmethod
-    def _coerce_default_for_editor(editor: ValueEditor, meta: dict[str, Any]) -> Any:
-        value = OptionsEditor._compute_default(meta)
+    def _coerce_default_for_editor(editor: ValueEditor, field, meta: OptionMeta) -> Any:
+        value = OptionsEditor._compute_default(field, meta)
         if isinstance(editor, BoolEditor):
             return bool(value)
         if isinstance(editor, IntEditor):
@@ -368,6 +374,49 @@ class OptionsEditor(QDialog):
         if isinstance(editor, StringEditor):
             return "" if value is None else str(value)
         return value
+
+    @staticmethod
+    def _default_value(field, meta: OptionMeta) -> Any:
+        if field.default is not MISSING:
+            return field.default
+        if field.default_factory is not MISSING:
+            return field.default_factory()
+        if callable(meta.default_factory):
+            return meta.default_factory()
+        if meta.default is not None or meta.default is False:
+            return meta.default
+        return MISSING
+
+    @staticmethod
+    def _meta(field) -> OptionMeta:
+        raw = field.metadata.get("option")
+        if isinstance(raw, OptionMeta):
+            return raw
+        if raw is None:
+            return OptionMeta()
+        if isinstance(raw, dict):
+            bounds = raw.get("bounds")
+            if bounds is None and ("min" in raw or "max" in raw):
+                bounds = (raw.get("min"), raw.get("max"))
+            if bounds is None and "range" in raw:
+                bounds = raw.get("range")
+            return OptionMeta(
+                label=raw.get("label"),
+                description=raw.get("description"),
+                editable=raw.get("editable", True),
+                required=raw.get("required", False),
+                step=raw.get("step"),
+                choices=raw.get("choices"),
+                choice_strict=raw.get("choice_strict", True),
+                labels=raw.get("labels"),
+                serialize=raw.get("serialize"),
+                deserialize=raw.get("deserialize"),
+                bounds=bounds,
+                default=raw.get("default"),
+                default_factory=raw.get("default_factory"),
+                doc=raw.get("doc"),
+            )
+        return OptionMeta()
 
     @staticmethod
     def _strip_optional(annotation: Any) -> Any:

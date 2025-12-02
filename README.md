@@ -16,8 +16,8 @@ from dc_options import option, Options
 from dc_options_editor import OptionsEditor
 
 class Train(Options):
-    epochs: int = option(default=10, min=1, max=1000)
-    lr: float = option(default=0.01, min=0.0)
+    epochs: int = option(default=10, bounds=(1, 1000))
+    lr: float = option(default=0.01, bounds=(0.0, None), step=0.001)
 
 cfg = Train()
 OptionsEditor.edit(cfg)   # opens a modal dialog
